@@ -1,0 +1,72 @@
+# Production deployment of 404 World Not Found to GitHub Pages.
+#
+# Nothing is published by a normal push. A deployment starts only when
+#   - a version tag vX.Y.Z is pushed, or
+#   - the workflow is started manually with an existing version tag (rollback),
+# and it then WAITS for the repository owner's explicit approval
+# (environment "github-pages": required reviewer, administrators cannot bypass).
+name: Deploy
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to publish, e.g. v0.34.0 (rollback = an older tag)'
+        required: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Resolve version
+        id: v
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version tag: $TAG"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.v.outputs.tag }}
+          lfs: false
+
+      - name: Check release contents
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          grep -q "<title>404 Alpha – ${TAG}" index.html || { echo "index.html <title> is not ${TAG}"; exit 1; }
+          for p in tools tests CLAUDE.md test-results .env; do
+            [ ! -e "$p" ] || { echo "Private path must not be published: $p"; exit 1; }
+          done
+          big=$(find . -path ./.git -prune -o -type f -size +100M -print)
+          [ -z "$big" ] || { echo "File >= 100 MB: $big"; exit 1; }
+
+      - name: Package site
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          rsync -a --exclude '.git' --exclude '.github' ./ "$RUNNER_TEMP/site/"
+          du -sh "$RUNNER_TEMP/site"
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+          retention-days: 1
+      - id: deployment
+        uses: actions/deploy-pages@v4
